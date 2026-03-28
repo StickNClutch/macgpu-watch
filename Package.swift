@@ -1,10 +1,15 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 5.8
 import PackageDescription
 
 let package = Package(
     name: "MacGPUWatch",
     platforms: [
         .macOS(.v14)
+    ],
+    products: [
+        .executable(name: "MacGPUWatch", targets: ["MacGPUWatch"]),
+        .executable(name: "MacGPUWatchApp", targets: ["MacGPUWatchApp"]),
+        .library(name: "GPUMonitorKit", targets: ["GPUMonitorKit"]),
     ],
     targets: [
         // Shared data collection library
