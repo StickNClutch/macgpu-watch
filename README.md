@@ -8,6 +8,18 @@ A real-time GPU performance monitor for Apple Silicon Macs (M1/M2/M3/M4), built 
 
 ## Features
 
+### Native macOS GUI App (SwiftUI)
+- **Full windowed application** with live-updating dashboard
+- **Interactive charts** with gradient area fills for device, renderer, tiler, and memory history
+- **Ring gauge** for memory usage percentage
+- **Sortable process table** (by GPU memory, name, or PID) with per-process memory bars
+- **Menu bar extra** showing quick GPU stats at a glance with top processes
+- **Settings panel** with refresh interval presets and sort preferences
+- **Thermal status** with SF Symbols icons and color coding
+- **Pause/resume** monitoring with a single click
+- **Dark mode** support with native macOS styling
+
+### CLI Tool
 - **Real-time GPU utilization** - Device, Renderer, Tiler, and Hardware Copy pipelines
 - **Per-process GPU tracking** - See which apps are using GPU resources and how much memory each consumes
 - **Memory monitoring** - In-use, allocated, and max working set with historical sparklines
@@ -45,13 +57,33 @@ A real-time GPU performance monitor for Apple Silicon Macs (M1/M2/M3/M4), built 
 ## Building
 
 ```bash
+# Build everything
 swift build -c release
-```
 
-The binary will be at `.build/release/MacGPUWatch`.
+# CLI only
+swift build -c release --product MacGPUWatch
+
+# GUI app only
+swift build -c release --product MacGPUWatchApp
+```
 
 ## Usage
 
+### GUI App
+```bash
+# Launch the GUI
+swift run MacGPUWatchApp
+
+# Or use the built binary
+.build/release/MacGPUWatchApp
+```
+
+The GUI app features:
+- A main dashboard window with all GPU stats, charts, and process table
+- A menu bar icon for quick glance at GPU status
+- Settings (Cmd+,) for refresh interval and display preferences
+
+### CLI Tool
 ```bash
 # Default monitoring (1s refresh)
 swift run MacGPUWatch

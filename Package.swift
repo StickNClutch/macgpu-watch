@@ -7,14 +7,37 @@ let package = Package(
         .macOS(.v14)
     ],
     targets: [
+        // Shared data collection library
+        .target(
+            name: "GPUMonitorKit",
+            path: "Sources/GPUMonitorKit",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("Metal"),
+                .linkedFramework("CoreGraphics"),
+            ]
+        ),
+        // CLI tool
         .executableTarget(
             name: "MacGPUWatch",
+            dependencies: ["GPUMonitorKit"],
             path: "Sources/MacGPUWatch",
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("Metal"),
                 .linkedFramework("CoreGraphics"),
             ]
-        )
+        ),
+        // SwiftUI GUI app
+        .executableTarget(
+            name: "MacGPUWatchApp",
+            dependencies: ["GPUMonitorKit"],
+            path: "Sources/MacGPUWatchApp",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("Metal"),
+                .linkedFramework("CoreGraphics"),
+            ]
+        ),
     ]
 )
