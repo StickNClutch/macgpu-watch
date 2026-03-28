@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "MacGPUWatch",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v13)
     ],
     products: [
         .executable(name: "MacGPUWatch", targets: ["MacGPUWatch"]),
