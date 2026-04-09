@@ -1,31 +1,72 @@
 import Foundation
+import Metal
 
 // MARK: - Metal Device Information
 
-public struct MetalDeviceDetails {
+/// Static information about the GPU obtained via the Metal framework and sysctl.
+public struct MetalDeviceInfo {
     public let name: String
-    public let registryID: UInt64
-    public let maxThreadgroupMemoryLength: Int
-    public let maxThreadsPerThreadgroup: (width: Int, height: Int, depth: Int)
-    public let recommendedMaxWorkingSetSize: UInt64
     public let hasUnifiedMemory: Bool
-    public let maxBufferLength: UInt64
-    public let supportedGPUFamilies: [String]
+    public let recommendedMaxWorkingSetSize: UInt64  // bytes
+    public let maxBufferLength: UInt64               // bytes
+    public let registryID: UInt64
+    public let supportedFamilies: [String]
+    public let gpuCoreCount: Int
 
-    public var recommendedMaxWorkingSetSizeMB: Double {
-        Double(recommendedMaxWorkingSetSize) / 1_048_576.0
-    }
-
-    public var recommendedMaxWorkingSetSizeGB: Double {
-        Double(recommendedMaxWorkingSetSize) / 1_073_741_824.0
-    }
-
-    public var maxBufferLengthGB: Double {
-        Double(maxBufferLength) / 1_073_741_824.0
-    }
+    public var maxWorkingSetGB: Double { Double(recommendedMaxWorkingSetSize) / 1_073_741_824 }
+    public var maxBufferGB: Double { Double(maxBufferLength) / 1_073_741_824 }
 }
 
-public func fetchMetalDeviceInfo() -> MetalDeviceDetails? {
+/// Query the default Metal device for GPU hardware details.
+/// Returns `nil` only if no Metal-capable GPU exists (shouldn't happen on Apple Silicon).
+public func fetchMetalDeviceInfo() -> MetalDeviceInfo? {
+    guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+
+    // Detect supported GPU families
+    var families: [String] = []
+    let familyChecks: [(MTLGPUFamily, String)] = [
+        (.apple9, "Apple Family 9"),
+        (.apple8, "Apple Family 8"),
+        (.apple7, "Apple Family 7"),
+        (.apple6, "Apple Family 6"),
+        (.apple5, "Apple Family 5"),
+        (.metal3, "Metal 3"),
+    ]
+    for (family, label) in familyChecks {
+        if device.supportsFamily(family) {
+            families.append(label)
+        }
+    }
+    if families.isEmpty { families.append("Metal") }
+
+    // GPU core count via sysctl (macOS exposes this for Apple Silicon)
+    let coreCount = sysctlInt("machdep.gpu.core_count")
+                  ?? detectCoreCountFromProfiler()
+                  ?? 0
+
+    return MetalDeviceInfo(
+        name: device.name,
+        hasUnifiedMemory: device.hasUnifiedMemory,
+        recommendedMaxWorkingSetSize: UInt64(device.recommendedMaxWorkingSetSize),
+        maxBufferLength: UInt64(device.maxBufferLength),
+        registryID: device.registryID,
+        supportedFamilies: families,
+        gpuCoreCount: coreCount
+    )
+}
+
+// MARK: - Helpers
+
+/// Read an integer sysctl by name.
+private func sysctlInt(_ name: String) -> Int? {
+    var value: Int64 = 0
+    var size = MemoryLayout<Int64>.size
+    guard sysctlbyname(name, &value, &size, nil, 0) == 0, value > 0 else { return nil }
+    return Int(value)
+}
+
+/// Fallback: parse system_profiler for GPU core count.
+private func detectCoreCountFromProfiler() -> Int? {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
     task.arguments = ["SPDisplaysDataType", "-json"]
@@ -37,40 +78,13 @@ public func fetchMetalDeviceInfo() -> MetalDeviceDetails? {
         try task.run()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
-
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
            let displays = json["SPDisplaysDataType"] as? [[String: Any]],
-           let gpu = displays.first {
-
-            let name = gpu["sppci_model"] as? String ?? "Apple GPU"
-            let metalFamily = gpu["spdisplays_metal_family"] as? String ?? "Apple"
-
-            let memTask = Process()
-            memTask.executableURL = URL(fileURLWithPath: "/usr/sbin/sysctl")
-            memTask.arguments = ["-n", "hw.memsize"]
-            let memPipe = Pipe()
-            memTask.standardOutput = memPipe
-            memTask.standardError = FileHandle.nullDevice
-            try memTask.run()
-            let memData = memPipe.fileHandleForReading.readDataToEndOfFile()
-            memTask.waitUntilExit()
-            let memStr = String(data: memData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
-            let totalMem = UInt64(memStr) ?? 0
-
-            let recommendedMax = totalMem * 3 / 4
-
-            return MetalDeviceDetails(
-                name: name,
-                registryID: 0,
-                maxThreadgroupMemoryLength: 32768,
-                maxThreadsPerThreadgroup: (1024, 1024, 1024),
-                recommendedMaxWorkingSetSize: recommendedMax,
-                hasUnifiedMemory: true,
-                maxBufferLength: min(totalMem, 256 * 1_073_741_824),
-                supportedGPUFamilies: [metalFamily, "Apple Family 9", "Metal 3"]
-            )
+           let gpu = displays.first,
+           let coresStr = gpu["sppci_cores"] as? String,
+           let cores = Int(coresStr) {
+            return cores
         }
     } catch {}
-
     return nil
 }

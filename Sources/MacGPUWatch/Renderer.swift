@@ -1,383 +1,245 @@
 import Foundation
+import GPUMonitorKit
 
 // MARK: - Terminal UI Renderer
 
-class Renderer {
-    private var lastFrameLines: Int = 0
+final class Renderer {
+    private var prevLineCount = 0
 
-    // Box-drawing characters
-    private let topLeft = "╭"
-    private let topRight = "╮"
-    private let bottomLeft = "╰"
-    private let bottomRight = "╯"
-    private let horizontal = "─"
-    private let vertical = "│"
-    private let teeLeft = "├"
-    private let teeRight = "┤"
+    // Box-drawing
+    private let TL = "╭", TR = "╮", BL = "╰", BR = "╯"
+    private let H = "─", V = "│", TL2 = "├", TR2 = "┤"
+
+    typealias History = (
+        device: HistoryBuffer, renderer: HistoryBuffer,
+        tiler: HistoryBuffer, memory: HistoryBuffer
+    )
 
     func render(
-        gpuStats: GPUPerformanceStats?,
-        metalInfo: MetalDeviceDetails?,
+        stats: GPUPerformanceStats?,
+        metal: MetalDeviceInfo?,
         processes: [ProcessGPUInfo],
         thermal: ThermalInfo,
-        history: (device: HistoryBuffer, renderer: HistoryBuffer, tiler: HistoryBuffer, memory: HistoryBuffer),
-        refreshCount: Int
+        history: History,
+        sampleCount: Int,
+        interval: TimeInterval
     ) -> String {
-        let (_, termWidth) = ANSI.terminalSize
-        let width = min(termWidth, 120)
-        var output = ""
+        let (_, termCols) = ANSI.terminalSize
+        let w = min(termCols, 120)
+        var out = ANSI.cursorHome + ANSI.hideCursor
 
-        output += ANSI.cursorHome
-        output += ANSI.hideCursor
+        out += headerSection(w, metal: metal)
+        out += deviceInfoSection(w, metal: metal, stats: stats)
+        out += utilizationSection(w, stats: stats, history: history)
+        out += memorySection(w, stats: stats, metal: metal, history: history)
+        out += thermalSection(w, thermal: thermal)
+        out += processSection(w, processes: processes)
+        out += footerLine(w, sampleCount: sampleCount, interval: interval)
 
-        // Header
-        output += renderHeader(width: width, gpuName: gpuStats?.gpuName ?? metalInfo?.name ?? "Apple GPU")
-        output += "\n"
-
-        // GPU Device Info Panel
-        output += renderDeviceInfoPanel(width: width, metalInfo: metalInfo, gpuStats: gpuStats)
-        output += "\n"
-
-        // Utilization Panel
-        output += renderUtilizationPanel(width: width, gpuStats: gpuStats, history: history)
-        output += "\n"
-
-        // Memory Panel
-        output += renderMemoryPanel(width: width, gpuStats: gpuStats, metalInfo: metalInfo, history: history)
-        output += "\n"
-
-        // Thermal Panel
-        output += renderThermalPanel(width: width, thermal: thermal)
-        output += "\n"
-
-        // Process Table
-        output += renderProcessTable(width: width, processes: processes)
-        output += "\n"
-
-        // Footer
-        output += renderFooter(width: width, refreshCount: refreshCount)
-
-        // Clear any leftover content from previous frame
-        let currentLines = output.components(separatedBy: "\n").count
-        if currentLines < lastFrameLines {
-            for _ in 0..<(lastFrameLines - currentLines) {
-                output += ANSI.clearLine + "\n"
+        // Wipe stale lines from previous frame
+        let lines = out.components(separatedBy: "\n").count
+        if lines < prevLineCount {
+            for _ in 0..<(prevLineCount - lines) {
+                out += ANSI.clearLine + "\n"
             }
         }
-        lastFrameLines = currentLines
-
-        return output
+        prevLineCount = lines
+        return out
     }
 
-    // MARK: - Header
+    // MARK: - Sections
 
-    private func renderHeader(width: Int, gpuName: String) -> String {
-        var s = ""
-        let title = " macgpu-watch "
-        let subtitle = " M4 GPU Performance Monitor "
-
-        s += "\(ANSI.bold)\(ANSI.brightCyan)"
-        s += drawBox(top: true, width: width)
-        s += "\n"
-        s += "\(vertical) \(ANSI.bgBlue)\(ANSI.brightWhite)\(ANSI.bold)\(centerText(title, width: width - 4))\(ANSI.reset)\(ANSI.brightCyan) \(vertical)\n"
-        s += "\(vertical) \(ANSI.reset)\(ANSI.dim)\(centerText(subtitle, width: width - 4))\(ANSI.reset)\(ANSI.brightCyan) \(vertical)\n"
-        s += drawDivider(width: width)
-        s += ANSI.reset
+    private func headerSection(_ w: Int, metal: MetalDeviceInfo?) -> String {
+        let c = ANSI.brightCyan
+        var s = "\(ANSI.bold)\(c)"
+        s += boxTop(w) + "\n"
+        s += "\(V) \(ANSI.bgBlue)\(ANSI.brightWhite)\(ANSI.bold)\(centerText(" macgpu-watch ", width: w - 4))\(ANSI.reset)\(c) \(V)\n"
+        let sub = " Apple Silicon GPU Performance Monitor "
+        s += "\(V) \(ANSI.reset)\(ANSI.dim)\(centerText(sub, width: w - 4))\(ANSI.reset)\(c) \(V)\n"
+        s += divider(w) + ANSI.reset
         return s
     }
 
-    // MARK: - Device Info Panel
+    private func deviceInfoSection(_ w: Int, metal: MetalDeviceInfo?, stats: GPUPerformanceStats?) -> String {
+        let iw = w - 4
+        var s = sectionTitle("GPU DEVICE INFO", w)
 
-    private func renderDeviceInfoPanel(width: Int, metalInfo: MetalDeviceDetails?, gpuStats: GPUPerformanceStats?) -> String {
-        var s = ""
-        let innerW = width - 4
+        let name = metal?.name ?? "Apple GPU"
+        let cores = metal?.gpuCoreCount ?? 0
+        let coreStr = cores > 0 ? " (\(cores)-core)" : ""
+        let families = metal?.supportedFamilies.joined(separator: ", ") ?? "Metal"
+        let maxWS = metal.map { String(format: "%.1f GB", $0.maxWorkingSetGB) } ?? "–"
 
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset) \(ANSI.bold)\(ANSI.brightWhite) GPU DEVICE INFO\(ANSI.reset)"
-        s += String(repeating: " ", count: max(0, innerW - 16))
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-
-        let gpuName = gpuStats?.gpuName ?? metalInfo?.name ?? "Apple M4 GPU"
-        let cores = gpuStats?.gpuCoreCount ?? 0
-        let coreStr = cores > 0 ? "\(cores)-core" : ""
-        let unified = metalInfo?.hasUnifiedMemory == true ? "Unified Memory" : ""
-        let families = metalInfo?.supportedGPUFamilies.joined(separator: ", ") ?? "Metal 3"
-
-        let line1 = "  Device: \(ANSI.brightWhite)\(gpuName)\(ANSI.reset) \(ANSI.dim)\(coreStr)\(ANSI.reset)"
-        s += "\(padRight(line1, to: innerW + countANSICodes(line1) - countANSICodes("")))"
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let line2 = "  Architecture: \(ANSI.brightWhite)Apple Silicon\(ANSI.reset) \(ANSI.dim)(\(unified))\(ANSI.reset)"
-        s += "\(padRight(line2, to: innerW + countANSICodes(line2) - countANSICodes("")))"
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let memGB = metalInfo?.recommendedMaxWorkingSetSizeGB ?? 0
-        let maxBufGB = metalInfo?.maxBufferLengthGB ?? 0
-        let line3 = "  Metal Support: \(ANSI.brightWhite)\(families)\(ANSI.reset) \(ANSI.dim)Max Working Set: \(String(format: "%.1f", memGB)) GB  Max Buffer: \(String(format: "%.1f", maxBufGB)) GB\(ANSI.reset)"
-        s += "\(padRight(line3, to: innerW + countANSICodes(line3) - countANSICodes("")))"
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        s += "\(ANSI.brightCyan)" + drawDivider(width: width) + ANSI.reset
+        s += row(w, "  Device:        \(ANSI.brightWhite)\(name)\(coreStr)\(ANSI.reset)")
+        s += row(w, "  Architecture:  \(ANSI.brightWhite)Apple Silicon\(ANSI.reset) \(ANSI.dim)(Unified Memory)\(ANSI.reset)")
+        s += row(w, "  Metal:         \(ANSI.brightWhite)\(families)\(ANSI.reset)  \(ANSI.dim)Max Working Set: \(maxWS)\(ANSI.reset)")
+        s += "\(ANSI.brightCyan)" + divider(w) + ANSI.reset
         return s
     }
 
-    // MARK: - Utilization Panel
+    private func utilizationSection(_ w: Int, stats: GPUPerformanceStats?, history: History) -> String {
+        let iw = w - 4
+        let barW = max(20, iw - 55)
+        let sparkW = max(10, iw - 60)
 
-    private func renderUtilizationPanel(width: Int, gpuStats: GPUPerformanceStats?, history: (device: HistoryBuffer, renderer: HistoryBuffer, tiler: HistoryBuffer, memory: HistoryBuffer)) -> String {
-        var s = ""
-        let innerW = width - 4
-        let barWidth = max(20, innerW - 55)
-        let sparkWidth = max(10, innerW - 60)
+        var s = sectionTitle("GPU UTILIZATION", w)
 
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset) \(ANSI.bold)\(ANSI.brightWhite) GPU UTILIZATION\(ANSI.reset)"
-        s += String(repeating: " ", count: max(0, innerW - 16))
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+        let devicePct   = stats?.deviceUtilization ?? 0
+        let rendererPct = stats?.rendererUtilization ?? 0
+        let tilerPct    = stats?.tilerUtilization ?? 0
+        let hwCopyPct   = stats?.hardwareCopyUtilization ?? 0
 
-        let devicePct = gpuStats?.deviceUtilization ?? 0
-        let rendererPct = gpuStats?.rendererUtilization ?? 0
-        let tilerPct = gpuStats?.tilerUtilization ?? 0
-        let hwCopyPct = gpuStats?.hardwareCopyUtilization ?? 0
+        s += utilRow("  Device   ", pct: devicePct, barW: barW, w: w)
+        s += sparkRow("           ", buf: history.device, sparkW: sparkW, w: w)
+        s += utilRow("  Renderer ", pct: rendererPct, barW: barW, w: w)
+        s += sparkRow("           ", buf: history.renderer, sparkW: sparkW, w: w)
+        s += utilRow("  Tiler    ", pct: tilerPct, barW: barW, w: w)
+        s += sparkRow("           ", buf: history.tiler, sparkW: sparkW, w: w)
+        s += utilRow("  HW Copy  ", pct: hwCopyPct, barW: barW, w: w)
 
-        // Device Utilization
-        s += renderUtilRow("  Device    ", pct: devicePct, barWidth: barWidth, width: width)
-        s += renderSparkRow("            ", history: history.device, sparkWidth: sparkWidth, width: width)
-
-        // Renderer Utilization
-        s += renderUtilRow("  Renderer  ", pct: rendererPct, barWidth: barWidth, width: width)
-        s += renderSparkRow("            ", history: history.renderer, sparkWidth: sparkWidth, width: width)
-
-        // Tiler Utilization
-        s += renderUtilRow("  Tiler     ", pct: tilerPct, barWidth: barWidth, width: width)
-        s += renderSparkRow("            ", history: history.tiler, sparkWidth: sparkWidth, width: width)
-
-        // HW Copy
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let hwLine = "  HW Copy    \(drawProgressBar(value: hwCopyPct, width: barWidth))  \(colorForUtilization(hwCopyPct))\(padLeft("\(hwCopyPct)%", to: 5))\(ANSI.reset)"
-        s += hwLine
-        s += String(repeating: " ", count: max(0, innerW - visibleLength(hwLine)))
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        s += "\(ANSI.brightCyan)" + drawDivider(width: width) + ANSI.reset
+        s += "\(ANSI.brightCyan)" + divider(w) + ANSI.reset
         return s
     }
 
-    private func renderUtilRow(_ label: String, pct: Int, barWidth: Int, width: Int) -> String {
-        let innerW = width - 4
-        var s = "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let line = "\(label)\(drawProgressBar(value: pct, width: barWidth))  \(colorForUtilization(pct))\(padLeft("\(pct)%", to: 5))\(ANSI.reset)"
-        s += line
-        s += String(repeating: " ", count: max(0, innerW - visibleLength(line)))
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-        return s
-    }
+    private func memorySection(_ w: Int, stats: GPUPerformanceStats?, metal: MetalDeviceInfo?, history: History) -> String {
+        let iw = w - 4
+        let barW = max(20, iw - 55)
+        let sparkW = max(10, iw - 60)
 
-    private func renderSparkRow(_ label: String, history: HistoryBuffer, sparkWidth: Int, width: Int) -> String {
-        let innerW = width - 4
-        var s = "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let avg = String(format: "%.0f", history.average)
-        let peak = String(format: "%.0f", history.peak)
-        let sparkline = drawSparkline(history.values, width: sparkWidth, maxValue: 100)
-        let line = "\(label)\(ANSI.dim)history:\(ANSI.reset) \(sparkline)  \(ANSI.dim)avg:\(avg)% peak:\(peak)%\(ANSI.reset)"
-        s += line
-        s += String(repeating: " ", count: max(0, innerW - visibleLength(line)))
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-        return s
-    }
+        var s = sectionTitle("GPU MEMORY", w)
 
-    // MARK: - Memory Panel
-
-    private func renderMemoryPanel(width: Int, gpuStats: GPUPerformanceStats?, metalInfo: MetalDeviceDetails?, history: (device: HistoryBuffer, renderer: HistoryBuffer, tiler: HistoryBuffer, memory: HistoryBuffer)) -> String {
-        var s = ""
-        let innerW = width - 4
-        let barWidth = max(20, innerW - 55)
-
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset) \(ANSI.bold)\(ANSI.brightWhite) GPU MEMORY\(ANSI.reset)"
-        s += String(repeating: " ", count: max(0, innerW - 11))
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        let inUse = gpuStats?.inUseSystemMemory ?? 0
-        let allocated = gpuStats?.allocatedSystemMemory ?? 0
-        let maxMem = metalInfo?.recommendedMaxWorkingSetSize ?? 0
+        let inUse = stats?.inUseSystemMemory ?? 0
+        let alloc = stats?.allocatedSystemMemory ?? 0
+        let maxMem = metal?.recommendedMaxWorkingSetSize ?? 0
         let pct = maxMem > 0 ? Int(Double(inUse) / Double(maxMem) * 100) : 0
 
-        // In-use memory bar
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let memLine = "  In Use     \(drawProgressBar(value: pct, width: barWidth))  \(colorForUtilization(pct))\(formatBytes(inUse))\(ANSI.reset)"
-        s += memLine
-        s += String(repeating: " ", count: max(0, innerW - visibleLength(memLine)))
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+        let bar = drawProgressBar(value: pct, width: barW)
+        let memStr = formatBytes(inUse)
+        s += row(w, "  In Use     \(bar)  \(colorForPercent(pct))\(memStr)\(ANSI.reset)")
 
-        // Sparkline
-        let sparkWidth = max(10, innerW - 60)
-        let memHistory = history.memory
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let sparkline = drawSparkline(memHistory.values, width: sparkWidth)
-        let sparkLine = "             \(ANSI.dim)history:\(ANSI.reset) \(sparkline)  \(ANSI.dim)peak:\(formatBytes(UInt64(memHistory.peak * 1_048_576)))\(ANSI.reset)"
-        s += sparkLine
-        s += String(repeating: " ", count: max(0, innerW - visibleLength(sparkLine)))
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+        let sparkline = drawSparkline(history.memory.values, width: sparkW)
+        let peakStr = formatBytes(UInt64(history.memory.peak * 1_048_576))
+        s += row(w, "             \(ANSI.dim)history:\(ANSI.reset) \(sparkline)  \(ANSI.dim)peak: \(peakStr)\(ANSI.reset)")
 
-        // Allocated
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let allocLine = "  Allocated  \(ANSI.brightWhite)\(formatBytes(allocated))\(ANSI.reset)  \(ANSI.dim)Max Working Set: \(formatBytes(maxMem))\(ANSI.reset)"
-        s += "  " + allocLine
-        s += String(repeating: " ", count: max(0, innerW - visibleLength(allocLine) - 2))
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+        let allocStr = formatBytes(alloc)
+        let maxStr = formatBytes(maxMem)
+        s += row(w, "  Allocated  \(ANSI.brightWhite)\(allocStr)\(ANSI.reset)  \(ANSI.dim)Max Working Set: \(maxStr)\(ANSI.reset)")
 
-        // Recovery count
-        if let recoveries = gpuStats?.recoveryCount, recoveries > 0 {
-            s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-            let recLine = "  \(ANSI.brightRed)GPU Recoveries: \(recoveries)\(ANSI.reset)"
-            s += "  " + recLine
-            s += String(repeating: " ", count: max(0, innerW - visibleLength(recLine) - 2))
-            s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+        if let rc = stats?.recoveryCount, rc > 0 {
+            s += row(w, "  \(ANSI.brightRed)GPU Recoveries: \(rc)\(ANSI.reset)")
         }
 
-        s += "\(ANSI.brightCyan)" + drawDivider(width: width) + ANSI.reset
+        s += "\(ANSI.brightCyan)" + divider(w) + ANSI.reset
         return s
     }
 
-    // MARK: - Thermal Panel
+    private func thermalSection(_ w: Int, thermal: ThermalInfo) -> String {
+        var s = sectionTitle("THERMAL STATUS", w)
 
-    private func renderThermalPanel(width: Int, thermal: ThermalInfo) -> String {
-        var s = ""
-        let innerW = width - 4
-
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset) \(ANSI.bold)\(ANSI.brightWhite) THERMAL STATUS\(ANSI.reset)"
-        s += String(repeating: " ", count: max(0, innerW - 15))
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let icon = thermalPressureIcon(thermal.thermalPressure)
-        let color = thermalPressureColor(thermal.thermalPressure)
-        var parts = "  Thermal Pressure: \(color)\(icon) \(thermal.thermalPressure.uppercased())\(ANSI.reset)"
+        let icon = thermalIcon(thermal.thermalPressure)
+        let col  = thermalColor(thermal.thermalPressure)
+        var line = "  Thermal Pressure: \(col)\(icon) \(thermal.thermalPressure.rawValue.uppercased())\(ANSI.reset)"
 
         if let temp = thermal.gpuTemperatureC {
-            let tempColor = temp > 90 ? ANSI.brightRed : temp > 70 ? ANSI.yellow : ANSI.brightGreen
-            parts += "    GPU Temp: \(tempColor)\(String(format: "%.1f", temp))°C\(ANSI.reset)"
+            let tc = temp > 90 ? ANSI.brightRed : temp > 70 ? ANSI.yellow : ANSI.brightGreen
+            line += "    GPU Temp: \(tc)\(String(format: "%.1f", temp))°C\(ANSI.reset)"
         }
-        if let power = thermal.gpuPowerW {
-            parts += "    Power: \(ANSI.brightWhite)\(String(format: "%.1f", power))W\(ANSI.reset)"
+        if let pw = thermal.gpuPowerW {
+            line += "    Power: \(ANSI.brightWhite)\(String(format: "%.1f", pw))W\(ANSI.reset)"
         }
 
-        s += parts
-        s += String(repeating: " ", count: max(0, innerW - visibleLength(parts)))
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        s += "\(ANSI.brightCyan)" + drawDivider(width: width) + ANSI.reset
+        s += row(w, line)
+        s += "\(ANSI.brightCyan)" + divider(w) + ANSI.reset
         return s
     }
 
-    // MARK: - Process Table
+    private func processSection(_ w: Int, processes: [ProcessGPUInfo]) -> String {
+        let iw = w - 4
+        var s = sectionTitle("GPU PROCESSES (\(processes.count))", w)
 
-    private func renderProcessTable(width: Int, processes: [ProcessGPUInfo]) -> String {
-        var s = ""
-        let innerW = width - 4
-
-        let count = processes.count
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset) \(ANSI.bold)\(ANSI.brightWhite) GPU PROCESSES (\(count))\(ANSI.reset)"
-        s += String(repeating: " ", count: max(0, innerW - 18 - "\(count)".count))
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
-
-        // Table header
-        s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-        let pidCol = padRight("  PID", to: 8)
-        let nameCol = padRight("PROCESS", to: max(20, innerW - 48))
-        let memCol = padLeft("GPU MEM", to: 12)
-        let timeCol = padLeft("GPU TIME", to: 12)
-        let barCol = padRight("USAGE", to: 14)
-        let headerLine = "\(ANSI.underline)\(ANSI.dim)\(pidCol)\(nameCol)\(memCol)  \(timeCol)  \(barCol)\(ANSI.reset)"
-        s += headerLine
-        s += String(repeating: " ", count: max(0, innerW - visibleLength(headerLine)))
-        s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+        // Column header
+        let nameW = max(20, iw - 48)
+        let hdr = "\(ANSI.underline)\(ANSI.dim)"
+            + padRight("  PID", to: 8)
+            + padRight("PROCESS", to: nameW)
+            + padLeft("GPU MEM", to: 12) + "  "
+            + padLeft("GPU TIME", to: 12) + "  "
+            + padRight("USAGE", to: 14)
+            + "\(ANSI.reset)"
+        s += row(w, hdr)
 
         if processes.isEmpty {
-            s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-            let emptyLine = "  \(ANSI.dim)No GPU processes detected (try running with sudo for full visibility)\(ANSI.reset)"
-            s += emptyLine
-            s += String(repeating: " ", count: max(0, innerW - visibleLength(emptyLine)))
-            s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+            s += row(w, "  \(ANSI.dim)No GPU processes detected (try running with sudo)\(ANSI.reset)")
         } else {
-            let maxProcessMem = processes.map(\.gpuMemoryBytes).max() ?? 1
-            let displayCount = min(processes.count, 15)
+            let maxMem = processes.map(\.gpuMemoryBytes).max() ?? 1
+            let show = min(processes.count, 15)
 
-            for proc in processes.prefix(displayCount) {
-                s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
+            for proc in processes.prefix(show) {
                 let pid = padRight("  \(proc.pid)", to: 8)
-                let name = padRight(proc.name, to: max(20, innerW - 48))
+                let nm  = padRight(proc.name, to: nameW)
                 let mem = padLeft(formatBytes(proc.gpuMemoryBytes), to: 12)
-                let time = padLeft(proc.gpuTimeMsFormatted, to: 12)
-                let barPct = maxProcessMem > 0 ? Int(Double(proc.gpuMemoryBytes) / Double(maxProcessMem) * 100) : 0
-                let miniBar = drawProgressBar(value: barPct, width: 10)
+                let tm  = padLeft(proc.gpuTimeFormatted, to: 12)
+                let barPct = maxMem > 0 ? Int(Double(proc.gpuMemoryBytes) / Double(maxMem) * 100) : 0
+                let mini = drawProgressBar(value: barPct, width: 10)
 
-                let line = "\(ANSI.brightWhite)\(pid)\(ANSI.reset)\(name)\(ANSI.brightCyan)\(mem)\(ANSI.reset)  \(ANSI.dim)\(time)\(ANSI.reset)  \(miniBar)"
-                s += line
-                s += String(repeating: " ", count: max(0, innerW - visibleLength(line)))
-                s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+                let line = "\(ANSI.brightWhite)\(pid)\(ANSI.reset)\(nm)"
+                    + "\(ANSI.brightCyan)\(mem)\(ANSI.reset)  "
+                    + "\(ANSI.dim)\(tm)\(ANSI.reset)  \(mini)"
+                s += row(w, line)
             }
 
-            if processes.count > displayCount {
-                s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-                let moreStr = "  \(ANSI.dim)... and \(processes.count - displayCount) more processes\(ANSI.reset)"
-                s += moreStr
-                s += String(repeating: " ", count: max(0, innerW - visibleLength(moreStr)))
-                s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+            if processes.count > show {
+                s += row(w, "  \(ANSI.dim)… and \(processes.count - show) more processes\(ANSI.reset)")
             }
 
-            // Total memory row
-            let totalGPUMem = processes.reduce(UInt64(0)) { $0 + $1.gpuMemoryBytes }
-            s += "\(ANSI.brightCyan)\(vertical)\(ANSI.reset)"
-            let totalLine = "  \(ANSI.bold)TOTAL GPU MEMORY:\(ANSI.reset) \(ANSI.brightCyan)\(formatBytes(totalGPUMem))\(ANSI.reset) across \(ANSI.brightWhite)\(processes.count)\(ANSI.reset) processes"
-            s += totalLine
-            s += String(repeating: " ", count: max(0, innerW - visibleLength(totalLine)))
-            s += " \(ANSI.brightCyan)\(vertical)\(ANSI.reset)\n"
+            let totalMem = processes.reduce(UInt64(0)) { $0 + $1.gpuMemoryBytes }
+            s += row(w, "  \(ANSI.bold)TOTAL GPU MEMORY:\(ANSI.reset) \(ANSI.brightCyan)\(formatBytes(totalMem))\(ANSI.reset) across \(ANSI.brightWhite)\(processes.count)\(ANSI.reset) processes")
         }
 
-        s += "\(ANSI.brightCyan)" + drawBox(top: false, width: width) + ANSI.reset
+        s += "\(ANSI.brightCyan)" + boxBottom(w) + "\(ANSI.reset)\n"
         return s
     }
 
-    // MARK: - Footer
-
-    private func renderFooter(width: Int, refreshCount: Int) -> String {
-        let now = Date()
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let timeStr = formatter.string(from: now)
-
-        let left = " \(ANSI.dim)Updated: \(timeStr)  Samples: \(refreshCount)\(ANSI.reset)"
-        let right = "\(ANSI.dim)Press Ctrl+C to exit  |  Refresh: 1s\(ANSI.reset) "
-        let padding = max(0, width - visibleLength(left) - visibleLength(right))
-        return left + String(repeating: " ", count: padding) + right + "\n"
+    private func footerLine(_ w: Int, sampleCount: Int, interval: TimeInterval) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        let left  = " \(ANSI.dim)Updated: \(fmt.string(from: Date()))  Samples: \(sampleCount)\(ANSI.reset)"
+        let right = "\(ANSI.dim)Ctrl+C to exit  |  Refresh: \(String(format: "%.1fs", interval))\(ANSI.reset) "
+        let gap = max(0, w - visibleLength(left) - visibleLength(right))
+        return left + String(repeating: " ", count: gap) + right + "\n"
     }
 
-    // MARK: - Box Drawing Helpers
+    // MARK: - Row Helpers
 
-    private func drawBox(top: Bool, width: Int) -> String {
-        let corner1 = top ? topLeft : bottomLeft
-        let corner2 = top ? topRight : bottomRight
-        return "\(corner1)\(String(repeating: horizontal, count: width - 2))\(corner2)"
+    /// A single content row inside the box.
+    private func row(_ w: Int, _ content: String) -> String {
+        let iw = w - 4
+        let vis = visibleLength(content)
+        let pad = max(0, iw - vis)
+        return "\(ANSI.brightCyan)\(V)\(ANSI.reset)\(content)\(String(repeating: " ", count: pad)) \(ANSI.brightCyan)\(V)\(ANSI.reset)\n"
     }
 
-    private func drawDivider(width: Int) -> String {
-        return "\(teeLeft)\(String(repeating: horizontal, count: width - 2))\(teeRight)\n"
+    private func utilRow(_ label: String, pct: Int, barW: Int, w: Int) -> String {
+        let bar = drawProgressBar(value: pct, width: barW)
+        return row(w, "\(label)\(bar)  \(colorForPercent(pct))\(padLeft("\(pct)%", to: 5))\(ANSI.reset)")
     }
 
-    // MARK: - Visible Length (strip ANSI codes)
-
-    private func visibleLength(_ str: String) -> Int {
-        let stripped = str.replacingOccurrences(
-            of: "\u{1B}\\[[0-9;]*[A-Za-z]",
-            with: "",
-            options: .regularExpression
-        )
-        return stripped.count
+    private func sparkRow(_ label: String, buf: HistoryBuffer, sparkW: Int, w: Int) -> String {
+        let spark = drawSparkline(buf.values, width: sparkW, maxValue: 100)
+        let avg = String(format: "%.0f", buf.average)
+        let pk  = String(format: "%.0f", buf.peak)
+        return row(w, "\(label)\(ANSI.dim)history:\(ANSI.reset) \(spark)  \(ANSI.dim)avg:\(avg)% peak:\(pk)%\(ANSI.reset)")
     }
 
-    private func countANSICodes(_ str: String) -> Int {
-        str.count - visibleLength(str)
+    private func sectionTitle(_ title: String, _ w: Int) -> String {
+        let iw = w - 4
+        let pad = max(0, iw - title.count - 1)
+        return "\(ANSI.brightCyan)\(V)\(ANSI.reset) \(ANSI.bold)\(ANSI.brightWhite) \(title)\(ANSI.reset)\(String(repeating: " ", count: pad))\(ANSI.brightCyan)\(V)\(ANSI.reset)\n"
     }
+
+    // MARK: - Box Drawing
+
+    private func boxTop(_ w: Int) -> String    { "\(TL)\(String(repeating: H, count: w - 2))\(TR)" }
+    private func boxBottom(_ w: Int) -> String  { "\(BL)\(String(repeating: H, count: w - 2))\(BR)" }
+    private func divider(_ w: Int) -> String    { "\(TL2)\(String(repeating: H, count: w - 2))\(TR2)\n" }
 }
