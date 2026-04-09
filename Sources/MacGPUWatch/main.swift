@@ -1,263 +1,214 @@
 import Foundation
+import GPUMonitorKit
 #if canImport(Darwin)
 import Darwin
 #endif
 
-// MARK: - macgpu-watch: M4 GPU Performance Monitor
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  macgpu-watch  —  Apple Silicon GPU Performance Monitor
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-// ─── Argument Parsing ─────────────────────────────────────────────
+// MARK: - Configuration
 
 struct Config {
-    var refreshInterval: TimeInterval = 1.0
-    var jsonOutput: Bool = false
+    var interval: TimeInterval = 1.0
+    var json: Bool = false
+    var once: Bool = false
     var showHeader: Bool = true
     var maxProcesses: Int = 15
-    var historyLength: Int = 60
-    var singleShot: Bool = false
+    var historySize: Int = 60
 }
 
 func parseArgs() -> Config {
-    var config = Config()
+    var cfg = Config()
     let args = CommandLine.arguments
-
     var i = 1
     while i < args.count {
         switch args[i] {
         case "-i", "--interval":
             i += 1
-            if i < args.count, let val = TimeInterval(args[i]) {
-                config.refreshInterval = max(0.1, val)
-            }
+            if i < args.count, let v = TimeInterval(args[i]) { cfg.interval = max(0.1, v) }
         case "-j", "--json":
-            config.jsonOutput = true
+            cfg.json = true
         case "-1", "--once":
-            config.singleShot = true
+            cfg.once = true
         case "-n", "--max-processes":
             i += 1
-            if i < args.count, let val = Int(args[i]) {
-                config.maxProcesses = val
-            }
+            if i < args.count, let v = Int(args[i]) { cfg.maxProcesses = max(1, v) }
         case "--no-header":
-            config.showHeader = false
+            cfg.showHeader = false
         case "-h", "--help":
-            printUsage()
-            exit(0)
+            printUsage(); exit(0)
         case "-v", "--version":
-            print("macgpu-watch v1.0.0")
-            exit(0)
+            print("macgpu-watch 1.0.0"); exit(0)
         default:
             fputs("Unknown option: \(args[i])\n", stderr)
-            printUsage()
-            exit(1)
+            printUsage(); exit(1)
         }
         i += 1
     }
-    return config
+    return cfg
 }
 
 func printUsage() {
-    let usage = """
-    \(ANSI.bold)macgpu-watch\(ANSI.reset) - M4 GPU Performance Monitor
+    print("""
+    \(ANSI.bold)macgpu-watch\(ANSI.reset) — Apple Silicon GPU Performance Monitor
 
     \(ANSI.bold)USAGE:\(ANSI.reset)
         macgpu-watch [OPTIONS]
 
     \(ANSI.bold)OPTIONS:\(ANSI.reset)
-        -i, --interval <sec>     Refresh interval in seconds (default: 1.0)
-        -j, --json               Output in JSON format
-        -1, --once               Run once and exit (snapshot mode)
-        -n, --max-processes <n>  Max number of processes to show (default: 15)
+        -i, --interval <sec>     Refresh interval (default: 1.0)
+        -j, --json               Output JSON (one object per sample)
+        -1, --once               Single snapshot then exit
+        -n, --max-processes <n>  Max processes to display (default: 15)
             --no-header          Hide the header banner
-        -h, --help               Show this help message
+        -h, --help               Show this help
         -v, --version            Show version
 
-    \(ANSI.bold)DESCRIPTION:\(ANSI.reset)
-        Monitors Apple M4 GPU utilization, memory usage, thermal status,
-        and per-process GPU resource consumption in real-time.
-
-        The monitor reads data from IOKit's AGXAccelerator driver and
-        Metal framework to provide comprehensive GPU insights.
+    \(ANSI.bold)EXAMPLES:\(ANSI.reset)
+        macgpu-watch                  # default monitoring
+        macgpu-watch -i 0.5           # 500 ms refresh
+        macgpu-watch -1 -j            # single JSON snapshot
+        sudo macgpu-watch             # full process visibility
 
     \(ANSI.bold)NOTES:\(ANSI.reset)
-        - Run with sudo for full per-process GPU visibility
-        - Best viewed in a terminal with 120+ column width
-        - Supports Apple Silicon Macs (M1/M2/M3/M4 family)
-
-    \(ANSI.bold)EXAMPLES:\(ANSI.reset)
-        macgpu-watch                  # Default monitoring
-        macgpu-watch -i 0.5           # 500ms refresh rate
-        macgpu-watch -1 -j            # Single JSON snapshot
-        sudo macgpu-watch             # Full process visibility
-    """
-    print(usage)
+        Reads IOKit AGXAccelerator performance counters and the Metal
+        framework.  Supports M1 / M2 / M3 / M4 family chips.
+    """)
 }
 
-// ─── JSON Output ──────────────────────────────────────────────────
+// MARK: - JSON Output
 
-func outputJSON(
-    gpuStats: GPUPerformanceStats?,
-    metalInfo: MetalDeviceDetails?,
+func emitJSON(
+    stats: GPUPerformanceStats?,
+    metal: MetalDeviceInfo?,
     processes: [ProcessGPUInfo],
     thermal: ThermalInfo
 ) {
-    var dict: [String: Any] = [:]
-    dict["timestamp"] = ISO8601DateFormatter().string(from: Date())
+    var dict: [String: Any] = ["timestamp": ISO8601DateFormatter().string(from: Date())]
 
-    if let stats = gpuStats {
+    if let s = stats {
         dict["gpu"] = [
-            "name": stats.gpuName,
-            "cores": stats.gpuCoreCount,
             "utilization": [
-                "device": stats.deviceUtilization,
-                "renderer": stats.rendererUtilization,
-                "tiler": stats.tilerUtilization,
-                "hardware_copy": stats.hardwareCopyUtilization,
+                "device": s.deviceUtilization,
+                "renderer": s.rendererUtilization,
+                "tiler": s.tilerUtilization,
+                "hardware_copy": s.hardwareCopyUtilization,
             ],
             "memory": [
-                "in_use_bytes": stats.inUseSystemMemory,
-                "allocated_bytes": stats.allocatedSystemMemory,
-                "in_use_mb": stats.inUseSystemMemoryMB,
-                "allocated_mb": stats.allocatedSystemMemoryMB,
+                "in_use_bytes": s.inUseSystemMemory,
+                "allocated_bytes": s.allocatedSystemMemory,
+                "in_use_mb": s.inUseMemoryMB,
             ],
-            "recovery_count": stats.recoveryCount,
+            "recovery_count": s.recoveryCount,
         ] as [String: Any]
     }
 
-    if let metal = metalInfo {
+    if let m = metal {
         dict["metal"] = [
-            "name": metal.name,
-            "unified_memory": metal.hasUnifiedMemory,
-            "recommended_max_working_set_bytes": metal.recommendedMaxWorkingSetSize,
-            "recommended_max_working_set_gb": metal.recommendedMaxWorkingSetSizeGB,
-            "max_buffer_length_gb": metal.maxBufferLengthGB,
-            "supported_families": metal.supportedGPUFamilies,
+            "name": m.name,
+            "unified_memory": m.hasUnifiedMemory,
+            "gpu_cores": m.gpuCoreCount,
+            "recommended_max_working_set_gb": m.maxWorkingSetGB,
+            "supported_families": m.supportedFamilies,
         ] as [String: Any]
     }
 
     dict["thermal"] = [
-        "pressure": thermal.thermalPressure,
+        "pressure": thermal.thermalPressure.rawValue,
         "gpu_temperature_c": thermal.gpuTemperatureC as Any,
-        "gpu_power_w": thermal.gpuPowerW as Any,
     ]
 
-    dict["processes"] = processes.map { proc in
+    dict["processes"] = processes.map { p in
         [
-            "pid": Int(proc.pid),
-            "name": proc.name,
-            "gpu_memory_bytes": Int(proc.gpuMemoryBytes),
-            "gpu_memory_mb": proc.gpuMemoryMB,
+            "pid": Int(p.pid),
+            "name": p.name,
+            "gpu_memory_bytes": p.gpuMemoryBytes,
+            "gpu_memory_mb": p.gpuMemoryMB,
         ] as [String: Any]
     }
 
-    if let jsonData = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]),
-       let jsonStr = String(data: jsonData, encoding: .utf8) {
-        print(jsonStr)
+    if let data = try? JSONSerialization.data(
+        withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]
+    ), let str = String(data: data, encoding: .utf8) {
+        print(str)
     }
 }
 
-// ─── Signal Handling ──────────────────────────────────────────────
+// MARK: - Signal Handling
 
-var keepRunning = true
+private var running = true
 
-func setupSignalHandlers() {
+func installSignalHandlers() {
     signal(SIGINT) { _ in
-        keepRunning = false
-        // Restore terminal
-        print(ANSI.showCursor, terminator: "")
-        print(ANSI.reset, terminator: "")
-        print("\n\(ANSI.brightCyan)macgpu-watch\(ANSI.reset): Monitoring stopped.\n")
+        running = false
+        print(ANSI.showCursor + ANSI.reset)
+        print("\n\(ANSI.brightCyan)macgpu-watch\(ANSI.reset): stopped.\n")
         exit(0)
     }
     signal(SIGTERM) { _ in
-        keepRunning = false
-        print(ANSI.showCursor, terminator: "")
-        print(ANSI.reset, terminator: "")
+        running = false
+        print(ANSI.showCursor + ANSI.reset)
         exit(0)
     }
     signal(SIGWINCH) { _ in
-        // Terminal resized - will be handled on next render
+        // Next render will pick up the new size
     }
 }
 
-// ─── Main Loop ────────────────────────────────────────────────────
+// MARK: - Entry Point
 
-func main() {
-    let config = parseArgs()
+let cfg = parseArgs()
 
-    let gpuCollector = GPUInfoCollector()
-    let thermalMonitor = ThermalMonitor()
-    let renderer = Renderer()
+let gpuCollector    = GPUInfoCollector()
+let thermalMonitor  = ThermalMonitor()
+let renderer        = Renderer()
 
-    // Fetch Metal info once (static info)
-    let metalInfo = fetchMetalDeviceInfo()
+// Metal info is static — fetch once
+let metalInfo = fetchMetalDeviceInfo()
 
-    // History buffers
-    var deviceHistory = HistoryBuffer(capacity: config.historyLength)
-    var rendererHistory = HistoryBuffer(capacity: config.historyLength)
-    var tilerHistory = HistoryBuffer(capacity: config.historyLength)
-    var memoryHistory = HistoryBuffer(capacity: config.historyLength)
+var deviceHistory   = HistoryBuffer(capacity: cfg.historySize)
+var rendererHistory = HistoryBuffer(capacity: cfg.historySize)
+var tilerHistory    = HistoryBuffer(capacity: cfg.historySize)
+var memoryHistory   = HistoryBuffer(capacity: cfg.historySize)
+var sampleCount     = 0
 
-    var refreshCount = 0
+func sample() {
+    sampleCount += 1
 
-    if config.singleShot {
-        // Single snapshot mode
-        let gpuStats = gpuCollector.fetchGPUStats()
-        let processes = gpuCollector.fetchProcessGPUUsage()
-        let thermal = thermalMonitor.fetchThermalInfo()
+    let stats     = gpuCollector.collectStats()
+    let processes = gpuCollector.collectProcesses(maxCount: cfg.maxProcesses)
+    let thermal   = thermalMonitor.read()
 
-        if config.jsonOutput {
-            outputJSON(gpuStats: gpuStats, metalInfo: metalInfo, processes: processes, thermal: thermal)
-        } else {
-            deviceHistory.append(Double(gpuStats?.deviceUtilization ?? 0))
-            rendererHistory.append(Double(gpuStats?.rendererUtilization ?? 0))
-            tilerHistory.append(Double(gpuStats?.tilerUtilization ?? 0))
-            memoryHistory.append(gpuStats?.inUseSystemMemoryMB ?? 0)
+    deviceHistory.append(Double(stats?.deviceUtilization ?? 0))
+    rendererHistory.append(Double(stats?.rendererUtilization ?? 0))
+    tilerHistory.append(Double(stats?.tilerUtilization ?? 0))
+    memoryHistory.append(stats?.inUseMemoryMB ?? 0)
 
-            let frame = renderer.render(
-                gpuStats: gpuStats, metalInfo: metalInfo,
-                processes: processes, thermal: thermal,
-                history: (deviceHistory, rendererHistory, tilerHistory, memoryHistory),
-                refreshCount: 1
-            )
-            print(frame)
-        }
-        return
+    if cfg.json {
+        emitJSON(stats: stats, metal: metalInfo, processes: processes, thermal: thermal)
+    } else {
+        let frame = renderer.render(
+            stats: stats, metal: metalInfo,
+            processes: processes, thermal: thermal,
+            history: (deviceHistory, rendererHistory, tilerHistory, memoryHistory),
+            sampleCount: sampleCount,
+            interval: cfg.interval
+        )
+        print(frame, terminator: "")
+        fflush(stdout)
     }
+}
 
-    // Interactive mode
-    setupSignalHandlers()
-
-    // Clear screen initially
+if cfg.once {
+    sample()
+} else {
+    installSignalHandlers()
     print(ANSI.clearScreen, terminator: "")
 
-    while keepRunning {
-        refreshCount += 1
-
-        let gpuStats = gpuCollector.fetchGPUStats()
-        let processes = gpuCollector.fetchProcessGPUUsage()
-        let thermal = thermalMonitor.fetchThermalInfo()
-
-        // Update history
-        deviceHistory.append(Double(gpuStats?.deviceUtilization ?? 0))
-        rendererHistory.append(Double(gpuStats?.rendererUtilization ?? 0))
-        tilerHistory.append(Double(gpuStats?.tilerUtilization ?? 0))
-        memoryHistory.append(gpuStats?.inUseSystemMemoryMB ?? 0)
-
-        if config.jsonOutput {
-            outputJSON(gpuStats: gpuStats, metalInfo: metalInfo, processes: processes, thermal: thermal)
-        } else {
-            let frame = renderer.render(
-                gpuStats: gpuStats, metalInfo: metalInfo,
-                processes: processes, thermal: thermal,
-                history: (deviceHistory, rendererHistory, tilerHistory, memoryHistory),
-                refreshCount: refreshCount
-            )
-            print(frame, terminator: "")
-            fflush(stdout)
-        }
-
-        Thread.sleep(forTimeInterval: config.refreshInterval)
+    while running {
+        sample()
+        Thread.sleep(forTimeInterval: cfg.interval)
     }
 }
-
-main()
